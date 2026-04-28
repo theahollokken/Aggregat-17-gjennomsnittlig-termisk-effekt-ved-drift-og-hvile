@@ -1,0 +1,502 @@
+"""
+Termisk energianalyse – Tvillingaggregat 17 (368_017)
+St. Olavs Hospital, Øya
+
+Endringer fra v2:
+  • Bruker alle rader fra rad 2 til og med rad 8066
+  • Avtrekkstemperatur: RT530 og RT540 hentes fra ark «Mastertid_aggregat»
+    i SIMULERINING_ST_OLAVS_NY.xlsx (ikke lenger fra BEV-filen)
+  • Gjennomsnitt av RT530 og RT540 brukes som T_avt
+  • Fjernet kumulativ energigraf
+  • Hvert plot lagres som separat PNG-fil
+  • Daglig energibruk vises i eget stolpediagram
+  • Skriver ut antall verdier brukt per kolonne
+  • Skriver ut formler og datakilde for alle beregninger
+
+Nødvendige filer (legg i samme mappe som scriptet):
+  - BEV_368_17_20260317.XLSX
+  - SIMULERINING_ST_OLAVS_NY.xlsx
+"""
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
+from pathlib import Path
+
+# ── CONFIG ────────────────────────────────────────────────────────────────────
+BEV_FILE  = "/Users/sigridoyre/Desktop/BEV_368_17.XLSX"
+SIM_FILE  = "/Users/sigridoyre/Desktop/SIMULERINING_ST_OLAVS_NY.xlsx"
+
+RHO  = 1.2    # Lufttetthet [kg/m³] ved ca. 20 °C
+CP   = 1005   # Spesifikk varmekapasitet luft [J/(kg·K)]
+DT_H = 5 / 60 # Tidsintervall [h] – 5 minutter
+
+MAX_DATA_ROW = 8066  # Maks Excel-radnummer (inklusiv) som leses
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def les_signal(all_sheets, sheet_name, max_row=MAX_DATA_ROW):
+    """
+    Les måleserie fra BEV-filen.
+
+    Radstruktur i arket (0-indeksert pandas):
+      0  : tom
+      1  : kolonneoverskrifter (DateTime | signalnavn)
+      2+ : måledata  ← vi leser fra her
+
+    max_row er Excel-radnummer (1-indeksert).
+    Excel-rad 2  = første datarad  → pandas iloc[2]
+    Excel-rad 8066                 → pandas iloc[8065]
+    Sliceindeks i iloc: [2 : 8066] = iloc[2:8066]
+
+    Nullverdier i Verdi beholdes (ikke droppet).
+    sort_index() håndterer ark sortert synkende (f.eks. 368_171).
+    """
+    df = all_sheets[sheet_name]
+    end_iloc = min(max_row, len(df))       # iloc-sluttindeks (eksklusiv)
+    data = df.iloc[2:end_iloc].copy()
+    data.columns = ["DateTime", "Verdi"]
+    data["DateTime"] = pd.to_datetime(data["DateTime"], errors="coerce")
+    data["Verdi"]    = pd.to_numeric(data["Verdi"],    errors="coerce")
+    data = data.dropna(subset=["DateTime"])
+    data = data.set_index("DateTime").sort_index()
+    return data["Verdi"]
+
+
+def resampler_til_5min(series, start, end):
+    """
+    Resample til eksakt 5-minuttersgrid.
+    Forward fill: verdien holdes konstant frem til neste måling.
+    """
+    idx = pd.date_range(start=start, end=end, freq="5min")
+    s = series.reindex(series.index.union(idx)).sort_index().ffill()
+    return s.reindex(idx)
+
+
+# ── LES DATA ─────────────────────────────────────────────────────────────────
+print("Leser Excel-filer …")
+bev_sheets = pd.read_excel(BEV_FILE, sheet_name=None)
+sim_sheets = pd.read_excel(SIM_FILE, sheet_name=None)
+
+# BEV-signaler
+q_til_raw = les_signal(bev_sheets, "368_171")    # RF430 Luftmengde tilluft [m³/h]
+t_til_raw = les_signal(bev_sheets, "368_1710")   # RT430 Temperatur tilluft [°C]
+# q_avt hentes nå fra Mastertid_aggregat (RF430_agg17), se nedenfor
+
+# ── RT530 og RT540 fra Mastertid_aggregat (SIMULERINING_ST_OLAVS_NY.xlsx) ────
+# Radstruktur: rad 1 (iloc[0]) = kolonneoverskrifter, rad 2–8066 = data
+# Excel-rad 2 = iloc[1], Excel-rad 8066 = iloc[8065]  → iloc[1:8066]
+# Merk: pandas bruker iloc[0] for rad 1 (overskrift), men siden vi leser
+# med header=0 er rada allerede brukt som header → iloc[0] = første datarad
+# → iloc[0:8065] tilsvarer Excel-rad 2 t.o.m. 8066
+
+master_df = sim_sheets["Mastertid_aggregat"]
+
+# Skriv ut alle kolonnenavn for å finne riktig navn på RT530/RT540
+print("\nKolonnenavn i Mastertid_aggregat:")
+print(list(master_df.columns))
+
+# Finn kolonner for timestamp, RT530 og RT540
+# Forventet: kolonnene heter noe med "mastertid", "RT530" og "RT540"
+# Justér kolonnenavn nedenfor hvis de avviker fra forventningen
+
+# Bruk iloc[0:8065] → tilsvarer Excel-rad 2 t.o.m. 8066
+master_data = master_df.iloc[0:8065].copy()
+
+# Identifiser riktige kolonnenavn (tilpass om nødvendig)
+timestamp_col = master_data.columns[0]           # Første kolonne = mastertid
+
+# Søk etter kolonner for aggregat 17 spesifikt (RT530_agg17 / RT540_agg17)
+rt530_cols = [c for c in master_data.columns
+              if "RT530" in str(c).upper() and "AGG17" in str(c).upper()]
+rt540_cols = [c for c in master_data.columns
+              if "RT540" in str(c).upper() and "AGG17" in str(c).upper()]
+
+if not rt530_cols:
+    raise ValueError(
+        f"Fant ikke RT530_agg17-kolonne i Mastertid_aggregat. "
+        f"Tilgjengelige kolonner: {list(master_data.columns)}"
+    )
+if not rt540_cols:
+    raise ValueError(
+        f"Fant ikke RT540_agg17-kolonne i Mastertid_aggregat. "
+        f"Tilgjengelige kolonner: {list(master_data.columns)}"
+    )
+
+rt530_col = rt530_cols[0]
+rt540_col = rt540_cols[0]
+print(f"\nBruker kolonner: '{rt530_col}' og '{rt540_col}' som avtrekkstemperatur")
+
+master_data[timestamp_col] = pd.to_datetime(master_data[timestamp_col], errors="coerce")
+master_data[rt530_col]     = pd.to_numeric(master_data[rt530_col], errors="coerce")
+master_data[rt540_col]     = pd.to_numeric(master_data[rt540_col], errors="coerce")
+master_data = master_data.dropna(subset=[timestamp_col])
+master_data = master_data.set_index(timestamp_col).sort_index()
+master_data = master_data[~master_data.index.duplicated(keep="first")]
+
+# RF430_agg17 – luftmengde avtrekk fra Mastertid_aggregat
+rf430_agg17_cols = [c for c in master_data.columns
+                   if "RF430" in str(c).upper() and "AGG17" in str(c).upper()]
+if not rf430_agg17_cols:
+    raise ValueError(
+        f"Fant ikke RF430_agg17-kolonne i Mastertid_aggregat. "
+        f"Tilgjengelige kolonner: {list(master_data.columns)}"
+    )
+rf430_col = rf430_agg17_cols[0]
+print(f"Bruker kolonne: '{rf430_col}' som luftmengde avtrekk")
+master_data[rf430_col] = pd.to_numeric(master_data[rf430_col], errors="coerce")
+q_avt_raw = master_data[rf430_col]
+q_avt_raw.name = "q_avt"
+
+# Differanse RT530 − RT540 → brukes direkte som dT i avtrekksberegningen
+t_avt_raw = master_data[rt530_col] - master_data[rt540_col]
+t_avt_raw.name = "dT_avt"
+
+# RT530 og RT540 separat (for plotting)
+t_rt530_raw = master_data[rt530_col]
+t_rt540_raw = master_data[rt540_col]
+
+# Utetemperatur: Excel-rad 1 (iloc[0]) er header, rad 2–8066 er data (iloc[0:8066])
+ute_df = sim_sheets["UteTemperaturer"].iloc[0:8066][["mastertid", "Temp opp mot master"]].copy()
+ute_df.columns = ["DateTime", "T_ute"]
+ute_df["DateTime"] = pd.to_datetime(ute_df["DateTime"], errors="coerce")
+ute_df["T_ute"]    = pd.to_numeric(ute_df["T_ute"], errors="coerce")
+ute_df = ute_df.dropna(subset=["DateTime"])
+ute_df = ute_df[ute_df["DateTime"].dt.year >= 2000]
+ute_df["DateTime"] = ute_df["DateTime"].dt.round("5min")   # retter ~1 sek offset
+ute_df = ute_df.set_index("DateTime").sort_index()
+ute_df = ute_df[~ute_df.index.duplicated(keep="first")]
+t_ute_raw = ute_df["T_ute"]
+
+KEY_RT530 = f"RT530 Avtrekkstemperatur ({rt530_col})"
+KEY_RT540 = f"RT540 Avtrekkstemperatur ({rt540_col})"
+
+raw_counts = {
+    "RF430 Luftmengde tilluft  (ark 368_171)":  len(q_til_raw),
+    "RT430 Temperatur tilluft  (ark 368_1710)": len(t_til_raw),
+    f"RF430 Luftmengde avtrekk  (Mastertid_aggregat, kol. {rf430_col})": len(q_avt_raw),
+    KEY_RT530:                                   len(t_rt530_raw),
+    KEY_RT540:                                   len(t_rt540_raw),
+    "dT_avt = RT530_agg17 − RT540_agg17":        len(t_avt_raw),
+    "Utetemperatur (UteTemperaturer)":            len(t_ute_raw),
+}
+
+# ── FELLES TIDSGRID ───────────────────────────────────────────────────────────
+start = max(s.index.min() for s in
+            [q_til_raw, t_til_raw, q_avt_raw, t_avt_raw, t_ute_raw]).ceil("5min")
+end   = pd.Timestamp("2026-03-01 00:00:00")
+
+q_til   = resampler_til_5min(q_til_raw,   start, end)
+t_til   = resampler_til_5min(t_til_raw,   start, end)
+q_avt   = resampler_til_5min(q_avt_raw,   start, end)
+t_avt   = resampler_til_5min(t_avt_raw,   start, end)
+t_rt530 = resampler_til_5min(t_rt530_raw, start, end)
+t_rt540 = resampler_til_5min(t_rt540_raw, start, end)
+t_ute   = resampler_til_5min(t_ute_raw,   start, end)
+
+n_intervall = len(q_til)
+
+resamp_counts = {
+    "RF430 Luftmengde tilluft  (ark 368_171)":  q_til.notna().sum(),
+    "RT430 Temperatur tilluft  (ark 368_1710)": t_til.notna().sum(),
+    f"RF430 Luftmengde avtrekk  (Mastertid_aggregat, kol. {rf430_col})": q_avt.notna().sum(),
+    KEY_RT530:                                   t_rt530.notna().sum(),
+    KEY_RT540:                                   t_rt540.notna().sum(),
+    "dT_avt = RT530_agg17 − RT540_agg17":        t_avt.notna().sum(),
+    "Utetemperatur (UteTemperaturer)":            t_ute.notna().sum(),
+}
+
+# ── BEREGNINGER ───────────────────────────────────────────────────────────────
+q_til_ms = q_til / 3600
+q_avt_ms = q_avt / 3600
+
+dT_til = t_til - t_ute
+dT_avt = t_avt  # allerede RT530_agg17 − RT540_agg17
+
+P_til = RHO * CP * q_til_ms * dT_til    # W
+P_avt = RHO * CP * q_avt_ms * dT_avt   # W
+
+E_til_kWh = P_til * DT_H / 1000
+E_avt_kWh = P_avt * DT_H / 1000
+
+E_til_dag = E_til_kWh.resample("D").sum()
+E_avt_dag = E_avt_kWh.resample("D").sum()
+
+E_til_total = E_til_kWh.sum()
+E_avt_total = E_avt_kWh.sum()
+
+
+# ── DRIFTSINNDELING ──────────────────────────────────────────────────────────
+hvile_mask = q_til < 7000
+aktiv_mask = q_til >= 7000
+
+# ── TERMISK EFFEKT – TILLUFT ─────────────────────────────────────────────────
+P_til = RHO * CP * q_til_ms * dT_til   # W
+P_til_kW = P_til / 1000
+
+P_til_hvile = P_til_kW.where(hvile_mask)
+P_til_aktiv = P_til_kW.where(aktiv_mask)
+
+
+# ── TERMISK EFFEKT – AVTREKK ────────────────────────────────────────────────
+P_avt = RHO * CP * q_avt_ms * dT_avt   # W
+P_avt_kW = P_avt / 1000
+
+P_avt_hvile = P_avt_kW.where(hvile_mask)
+P_avt_aktiv = P_avt_kW.where(aktiv_mask)
+
+# ══════════════════════════════════════════════════════════════════════════════
+# KONSOLLUTSKRIFT
+# ══════════════════════════════════════════════════════════════════════════════
+
+SEP = "=" * 65
+
+print(f"\n{SEP}")
+print("  FORMLER OG DATAKILDER")
+print(SEP)
+print(f"""
+DATAKILDER
+──────────
+  q_til  : BEV_368_17_20260317.XLSX → ark 368_171
+            RF430 Luftmengde tilluft  [m³/h]
+            Excel-rader 2 t.o.m. min(8066, siste tilgjengelige rad)
+
+  t_til  : BEV_368_17_20260317.XLSX → ark 368_1710
+            RT430 Temperatur tilluft  [°C]
+            Excel-rader 2 t.o.m. min(8066, siste tilgjengelige rad)
+
+  q_avt  : SIMULERINING_ST_OLAVS_NY.xlsx → ark Mastertid_aggregat
+            Kolonne RF430_agg17  [m³/h]
+            Excel-rader 2 t.o.m. min(8066, siste tilgjengelige rad)
+
+  t_avt  : SIMULERINING_ST_OLAVS_NY.xlsx → ark Mastertid_aggregat
+            Kolonner: {rt530_col} og {rt540_col}  [°C]
+            dT_avt = RT530_agg17 − RT540_agg17 (differanse, ikke mot ute)
+            Excel-rader 2 t.o.m. min(8066, siste tilgjengelige rad)
+
+  t_ute  : SIMULERINING_ST_OLAVS_NY.xlsx → ark UteTemperaturer
+            Kolonne «Temp opp mot master»  [°C]  (allerede 5-min grid)
+            Stasjon: Trondheim – Voll (SN68860)
+
+KONSTANTER
+──────────
+  ρ  = 1.2   kg/m³      Lufttetthet ved ca. 20 °C
+  cp = 1005  J/(kg·K)   Spesifikk varmekapasitet, tørr luft
+  Δt = 5 min = 5/60 h   Tidsintervall
+
+RESAMPLING
+──────────
+  Alle signaler resamples til nøyaktig 5-minutters intervaller.
+  Metode: forward fill – verdien holdes konstant frem til neste måling.
+  Nullverdier beholdes (som forespurt).
+
+FORMLER
+───────
+  Steg 1 – Konverter luftmengde fra m³/h til m³/s:
+    Q_ms = Q_mh / 3600
+
+  Steg 2 – Temperaturdifferanse mot utetemperatur:
+    ΔT_til = T_tilluft − T_ute                      [K]
+    ΔT_avt = RT530_agg17 − RT540_agg17              [K]
+
+    Fortegn:
+      Positiv → luften er varmere enn ute.
+      Tilluft:  aggregatet har tilført varme til luften.
+      Avtrekk:  luften bærer varme ut av bygget.
+
+  Steg 3 – Termisk effekt per 5-min intervall:
+    P_til = ρ · cp · Q_til_ms · ΔT_til  [W]
+    P_avt = ρ · cp · Q_avt_ms · ΔT_avt  [W]
+
+  Steg 4 – Termisk energi per 5-min intervall:
+    E_til = P_til · (5/60) / 1000        [kWh]
+    E_avt = P_avt · (5/60) / 1000        [kWh]
+
+  Steg 5 – Daglig energi:
+    E_dag_til = Σ E_til  (summert per kalenderdag)
+    E_dag_avt = Σ E_avt  (summert per kalenderdag)
+
+  Steg 6 – Total energi over hele perioden:
+    E_total_til = Σ E_til
+    E_total_avt = Σ E_avt
+""")
+
+print(f"{SEP}")
+print("  ANTALL VERDIER BRUKT")
+print(SEP)
+print(f"  {'Signal':<54}  {'Rådata':>8}  {'Etter 5-min':>12}")
+print(f"  {'-'*54}  {'-'*8}  {'-'*12}")
+for navn in raw_counts:
+    print(f"  {navn:<54}  {raw_counts[navn]:>8}  {resamp_counts[navn]:>12}")
+print(f"")
+print(f"  Antall 5-min intervaller totalt            : {n_intervall:>7}")
+print(f"  Analyseperiode: {start}  →  {end}")
+print(f"")
+print(f"  Merk: Alle signaler har ulik original oppløsning:")
+print(f"    q_til / q_avt : 15-min rådata  (forward-fylt til 5-min)")
+print(f"    t_til         :  1-min rådata  (forward-fylt resten)")
+print(f"    dT_avt (RT530−RT540): oppløsning fra Mastertid_aggregat")
+print(f"    t_ute         :  5-min rådata  (direkte bruk)")
+
+print(f"\n{SEP}")
+print("  RESULTATER – TOTALSUMMER")
+print(SEP)
+print(f"  Total termisk energi TILLUFT  : {E_til_total:>10.1f} kWh")
+print(f"  Total termisk energi AVTREKK  : {E_avt_total:>10.1f} kWh")
+print(f"  Middel luftmengde tilluft     : {q_til.mean():>10.1f} m³/h")
+print(f"  Middel luftmengde avtrekk     : {q_avt.mean():>10.1f} m³/h")
+print(f"  Middel termisk effekt til     : {P_til.mean()/1000:>10.2f} kW")
+print(f"  Middel termisk effekt avt     : {P_avt.mean()/1000:>10.2f} kW")
+
+print(f"\n{SEP}")
+print("  DAGLIG ENERGI")
+print(SEP)
+print(f"  {'Dato':<12}  {'Tilluft (kWh)':>14}  {'Avtrekk (kWh)':>14}")
+print(f"  {'-'*12}  {'-'*14}  {'-'*14}")
+for dag in E_til_dag.index:
+    print(f"  {str(dag.date()):<12}  {E_til_dag[dag]:>14.1f}  {E_avt_dag[dag]:>14.1f}")
+print(f"\n{SEP}\n")
+
+P_til_maks = P_til.max() / 1000   # kW
+P_avt_maks = P_avt.max() / 1000   # kW
+
+print(f"  Maks termisk effekt TILLUFT   : {P_til_maks:>10.1f} kW")
+print(f"  Maks termisk effekt AVTREKK   : {P_avt_maks:>10.1f} kW")
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PLOTT
+# ══════════════════════════════════════════════════════════════════════════════
+
+def lagre(fig, filnavn):
+    fig.tight_layout()
+    p = Path(filnavn)
+    fig.savefig(p, dpi=150, bbox_inches="tight")
+    print(f"  → Lagret: {p.resolve()}")
+    plt.show()
+    plt.close(fig)
+
+
+dfmt = mdates.DateFormatter("%d.%m\n%H:%M")
+aloc = mdates.AutoDateLocator()
+
+# ── Plot 1: Luftmengder ───────────────────────────────────────────────────────
+fig, ax = plt.subplots(figsize=(14, 5))
+ax.plot(q_til.index, q_til.values, color="#1f77b4", lw=0.8, label="Tilluft (m³/h)")
+ax.plot(q_avt.index, q_avt.values, color="#d62728", lw=0.8,
+        label="Avtrekk (m³/h)", alpha=0.85)
+ax.set_title("Luftmengder – Aggregat 17  ", fontweight="bold")
+ax.set_ylabel("Luftmengde (m³/h)")
+ax.legend(fontsize=9)
+ax.grid(True, alpha=0.3)
+ax.xaxis.set_major_formatter(dfmt)
+ax.xaxis.set_major_locator(aloc)
+lagre(fig, "plot1_luftmengder.png")
+
+# ── Plot 2: Temperaturer ──────────────────────────────────────────────────────
+# Viser RT530, RT540, gjennomsnitt (T_avt), tilluft og utetemperatur
+fig, ax = plt.subplots(figsize=(14, 5))
+ax.plot(t_til.index,   t_til.values,   color="#1f77b4", lw=0.8, label="T tilluft (°C)")
+ax.plot(t_rt530.index, t_rt530.values, color="#ff7f0e", lw=0.7, alpha=0.7,
+        label=f"RT530 – {rt530_col} (°C)")
+ax.plot(t_rt540.index, t_rt540.values, color="#9467bd", lw=0.7, alpha=0.7,
+        label=f"RT540 – {rt540_col} (°C)")
+ax.plot(t_avt.index,   t_avt.values,   color="#d62728", lw=1.1,
+        label="dT avtrekk = RT530 − RT540 (K)")
+ax.plot(t_ute.index,   t_ute.values,   color="#2ca02c", lw=0.8,
+        label="T ute (°C)", alpha=0.85)
+ax.set_title("Temperaturer – Aggregat 17  \n"
+             "dT avtrekk = RT530_agg17 − RT540_agg17",
+             fontweight="bold")
+ax.set_ylabel("Temperatur (°C)")
+ax.legend(fontsize=8)
+ax.grid(True, alpha=0.3)
+ax.xaxis.set_major_formatter(dfmt)
+ax.xaxis.set_major_locator(aloc)
+lagre(fig, "plot2_temperaturer.png")
+
+# ── Plot 3: Termisk effekt ────────────────────────────────────────────────────
+fig, ax = plt.subplots(figsize=(14, 5))
+ax.plot(P_til.index, P_til.values / 1000, color="#1f77b4", lw=0.8,
+        label="Effekt tilluft (kW)")
+ax.plot(P_avt.index, P_avt.values / 1000, color="#d62728", lw=0.8,
+        label="Effekt avtrekk (kW)", alpha=0.85)
+ax.axhline(0, color="black", lw=0.6, ls="--")
+ax.set_title("Termisk effekt – Aggregat 17\n", fontweight="bold")
+ax.set_ylabel("Termisk effekt (kW)")
+ax.legend(fontsize=9)
+ax.grid(True, alpha=0.3)
+ax.xaxis.set_major_formatter(dfmt)
+ax.xaxis.set_major_locator(aloc)
+lagre(fig, "plot3_termisk_effekt.png")
+
+# ── Plot 4: Daglig energi ─────────────────────────────────────────────────────
+datoer = [d.date() for d in E_til_dag.index]
+x = np.arange(len(datoer))
+w = 0.38
+
+fig, ax = plt.subplots(figsize=(14, 6))
+b_til = ax.bar(x - w/2, E_til_dag.values, w, color="#1f77b4",
+               label=f"Tilluft  (tot. {E_til_total:.0f} kWh)")
+b_avt = ax.bar(x + w/2, E_avt_dag.values, w, color="#d62728", alpha=0.85,
+               label=f"Avtrekk  (tot. {E_avt_total:.0f} kWh)")
+ax.set_xticks(x)
+ax.set_xticklabels([str(d) for d in datoer], rotation=45, ha="right", fontsize=8)
+ax.set_title("Daglig termisk energi – Aggregat 17\n", fontweight="bold")
+ax.set_ylabel("Termisk energi (kWh/dag)")
+ax.legend(fontsize=9)
+ax.grid(True, axis="y", alpha=0.3)
+
+ymax = max(max(E_til_dag.values), max(E_avt_dag.values))
+for bar in b_til:
+    h = bar.get_height()
+    ax.text(bar.get_x() + bar.get_width()/2, h + ymax*0.005,
+            f"{h:.0f}", ha="center", va="bottom", fontsize=6, color="#1f77b4")
+for bar in b_avt:
+    h = bar.get_height()
+    ax.text(bar.get_x() + bar.get_width()/2, h + ymax*0.005,
+            f"{h:.0f}", ha="center", va="bottom", fontsize=6, color="#d62728")
+
+lagre(fig, "plot4_daglig_energi.png")
+
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TOTAL ENERGI / EFFEKT PER DRIFTSSCENARIO
+# ══════════════════════════════════════════════════════════════════════════════
+
+print(f"\n{SEP}")
+print("  TOTAL ENERGI – SCENARIOER (LUFTMENGDE BASERT)")
+print(SEP)
+
+# ── MASKER ────────────────────────────────────────────────────────────────────
+mask_rf430_over  = q_til > 7000
+mask_rf430_under = q_til <= 7000
+
+mask_rf530_over  = q_avt > 7000
+mask_rf530_under = q_avt <= 7000
+
+# ── TILLUFT ENERGI ────────────────────────────────────────────────────────────
+E_til_over_7000  = E_til_kWh[mask_rf430_over].sum()
+E_til_under_7000 = E_til_kWh[mask_rf430_under].sum()
+
+# ── AVTREKK ENERGI ───────────────────────────────────────────────────────────
+E_avt_over_7000  = E_avt_kWh[mask_rf530_over].sum()
+E_avt_under_7000 = E_avt_kWh[mask_rf530_under].sum()
+
+# ── TOTAL ───────────────────────────────────────────────────────
+E_total_over_7000  = E_til_over_7000 + E_til_under_7000
+E_total_under_7000 = E_avt_over_7000 + E_avt_under_7000
+
+# ── UTSKRIFT ──────────────────────────────────────────────────────────────────
+print("\nTILLUFT (RF430)")
+print(f"  > 7000 m³/h : {E_til_over_7000:>10.1f} kWh")
+print(f"  ≤ 7000 m³/h : {E_til_under_7000:>10.1f} kWh")
+
+print("\nAVTREKK (RF530)")
+print(f"  > 7000 m³/h : {E_avt_over_7000:>10.1f} kWh")
+print(f"  ≤ 7000 m³/h : {E_avt_under_7000:>10.1f} kWh")
+
+print("\nTOTAL")
+print(f"  > 7000 m³/h : {E_total_over_7000:>10.1f} kWh")
+print(f"  ≤ 7000 m³/h : {E_total_under_7000:>10.1f} kWh")
